@@ -56,7 +56,19 @@ SHOP_JC = "ジェーシカ"
 # 2026-11-19 追加（2次拡張）: 買取ホムラ（公開JSON API・全件）／買取wiki（JAN検索・ローテーション）
 SHOP_HM = "買取ホムラ"
 SHOP_WK = "買取wiki"
-SOURCES = (SHOP_KI, SHOP_RD, SHOP_KS, SHOP_MR, SHOP_KK, SHOP_TW, SHOP_DR, SHOP_JC, SHOP_HM, SHOP_WK)
+SHOP_1C = "買取1丁目"
+# 2026-11-24 追加（第3次拡張: hikaku掲載店のうちJAN+価格が機械取得できる店）
+SHOP_AB = "アバウテック"
+SHOP_SM = "買取ソムリエ"
+SHOP_B1 = "買取ベストワン"
+SHOP_TO = "買取 TOP OFFER"
+SHOP_ST = "買取スター"
+SHOP_TB = "買取当番"
+SHOP_RE = "買取楽園"
+SHOP_TJ = "TOJO"
+SHOP_PD = "PANDA買取"
+SOURCES = (SHOP_KI, SHOP_RD, SHOP_KS, SHOP_MR, SHOP_KK, SHOP_TW, SHOP_DR, SHOP_JC, SHOP_HM, SHOP_WK, SHOP_1C,
+           SHOP_AB, SHOP_SM, SHOP_B1, SHOP_TO, SHOP_ST, SHOP_TB, SHOP_RE, SHOP_TJ, SHOP_PD)
 # 追加店の取得上限（毎時の実行時間を 10〜15分に収めるための安全弁）
 MR_MAX_PAGES = 49           # 森森買取: 合計ページ数（1ページ50件）
 KK_MAX_PAGES = 55           # 携帯空間: 合計ページ数（1ページ12件）
@@ -805,6 +817,389 @@ def fetch_homura(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
     return out, fails == 0 and len(out) > 0
 
 
+IC_API = "https://www.1-chome.com/api/index/getImpoProduct"
+
+
+def _ic_new_price(details: list) -> tuple[int, int]:
+    """未開封/新品未使用の状態価格とその detail id を返す。無ければ (0, 0)。"""
+    best, best_id = 0, 0
+    for d in details or []:
+        nm = d.get("kbDetailName") or ""
+        if ("未開封" in nm) or ("新品未使用" in nm):
+            p = int(d.get("kbDetailPrice") or 0)
+            if p > best:
+                best, best_id = p, int(d.get("allGoodsKbDetailId") or 0)
+    return best, best_id
+
+
+def fetch_1chome(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取1丁目: 公開API getImpoProduct（買取強化商品・全ページ）。
+
+    JANはスマホ系が色別 keitaiColorOptions[].jan、それ以外はトップレベル jan。
+    価格は未開封/新品未使用の状態価格（スマホは色別の varPrice を加算）。
+    scan_db に既にあるJANだけを返す（未発売の予想商品を新規登録しないため）。
+    """
+    try:
+        db = load_json_file(ROOT / "scan_db.json", {}) or {}
+        known = {str(it.get("jan")) for it in db.get("items") or [] if it.get("jan")}
+    except Exception:
+        known = set()
+    out: dict[str, dict] = {}
+    page, total_pages, fails = 1, 0, 0
+    cap = limit if limit else 20
+    while page <= cap:
+        b = f.get(f"{IC_API}?page={page}&size=24")
+        if not b:
+            fails += 1
+            if fails >= 3:
+                break
+            page += 1
+            continue
+        fails = 0
+        try:
+            data = json.loads(b.decode("utf-8", "ignore"))
+            rows = (data.get("data") or {}).get("content") or []
+            total_pages = int((data.get("data") or {}).get("totalPages") or 0)
+        except Exception:
+            break
+        if not rows:
+            break
+        for r in rows:
+            base, did = _ic_new_price(r.get("goodsKbDetails") or [])
+            if base <= 0:
+                continue
+            name = clean_name(r.get("title") or "")
+            pairs: list[tuple[str, int]] = []
+            if r.get("isKeitaiItem"):
+                for c in r.get("keitaiColorOptions") or []:
+                    jan = str(c.get("jan") or "")
+                    var = 0
+                    for rel in c.get("keitaiKbDetailColorRels") or []:
+                        if int(rel.get("keitaiKbDetailId") or 0) == did:
+                            var = int(rel.get("varPrice") or 0)
+                    if jan_ok(jan) and base + var > 0:
+                        pairs.append((jan, base + var))
+            else:
+                jan = str(r.get("jan") or "")
+                if jan_ok(jan):
+                    pairs.append((jan, base))
+            for jan, price in pairs:
+                if known and jan not in known:
+                    continue
+                cur = out.get(jan)
+                if cur and cur["price"] >= price:
+                    continue
+                out[jan] = {"price": price, "name": name}
+        if total_pages and page >= total_pages:
+            break
+        page += 1
+    print(f"    買取1丁目: {len(out):,}件（{page}ページ・全{total_pages or '?'}ページ）", flush=True)
+    return out, fails == 0 and len(out) > 0
+
+
+# ---------------------------------------------------------------- 追加店（2026-11-24 第3次拡張）
+
+def _known_jans() -> set[str]:
+    """scan_db に既にあるJAN集合。新規商品を作らないための制限用（fetch_1chome と同じ流儀）。"""
+    try:
+        db = load_json_file(ROOT / "scan_db.json", {}) or {}
+        return {str(it.get("jan")) for it in db.get("items") or [] if it.get("jan")}
+    except Exception:
+        return set()
+
+
+def _keep(out: dict, known: set, jan: str, price: int, name: str) -> None:
+    if not jan_ok(jan) or price <= 0:
+        return
+    if known and jan not in known:
+        return
+    cur = out.get(jan)
+    if cur and cur["price"] >= price:
+        return
+    out[jan] = {"price": int(price), "name": clean_name(re.sub(r"<[^>]+>", "", name or ""))}
+
+
+def fetch_aboutec(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """アバウテック: /purchase/ 一覧（サーバ描画HTML・全641ページ実測）。
+
+    カード見出し <h3 class="title"> を区切りに、新品買取価格と JANコード を拾う。
+    「お問い合わせください」の商品は価格が無いので自然に除外される。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    cap = limit if limit else 700
+    fails = 0
+    page = 1
+    while page <= cap:
+        t = f.get_text(f"https://aboutec.jp/purchase/?p={page}")
+        if not t:
+            fails += 1
+            if fails >= 3:
+                break
+            page += 1
+            continue
+        fails = 0
+        chunks = t.split('<h3 class="title">')
+        if len(chunks) <= 1:
+            break
+        for ch in chunks[1:]:
+            nm = ch.split("</h3>", 1)[0]
+            pm = re.search(r"新品買取価格</dt>\s*<dd>([\d,]+)円</dd>", ch)
+            jm = re.search(r"JANコード</th>\s*<td>(\d{13})</td>", ch)
+            if pm and jm:
+                _keep(out, known, jm.group(1), int(pm.group(1).replace(",", "")), nm)
+        page += 1
+    print(f"    アバウテック: {len(out):,}件（{page - 1}ページ）", flush=True)
+    return out, len(out) > 0
+
+
+SM_CARD_RE = re.compile(
+    r'font-bold text-lg[^"]*"><span>([^<]+)</span></p>.{0,800}?JAN\s*:\s*(?:<!-- -->)?\s*(\d{13})'
+    r'.{0,800}?text-price-red"><span>([\d,]+)</span>', re.S)
+
+
+def fetch_somurie(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取ソムリエ: Next.js SSR のカテゴリ別商品一覧。カードに JAN と価格が埋め込まれている。
+
+    ページ送りは実質無し（page=2以降は1ページ目と同一）ため、カテゴリと
+    サブカテゴリのリンクをたどる。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    base = "https://somurie-kaitori.com"
+    urls = [f"{base}/products?category={c}" for c in range(1, 13)]
+    if limit:
+        urls = urls[:limit]
+    seen: set[str] = set()
+    i = 0
+    while i < len(urls):
+        u = urls[i]
+        i += 1
+        if u in seen:
+            continue
+        seen.add(u)
+        t = f.get_text(u)
+        if not t:
+            continue
+        for href in re.findall(r'href="([^"]*subcategory=\d+[^"]*)"', t):
+            href = href.replace("&amp;", "&")
+            nu = base + href if href.startswith("/") else href
+            if nu not in seen and nu not in urls:
+                urls.append(nu)
+        for name, jan, price in SM_CARD_RE.findall(t):
+            _keep(out, known, jan, int(price.replace(",", "")), name)
+    print(f"    買取ソムリエ: {len(out):,}件（{len(seen)}ページ）", flush=True)
+    return out, len(out) > 0
+
+
+B1_LINE_RE = re.compile(r"JAN:(\d{13})／買取価格:([\d,]+)円")
+B1_PAGES = ("keitai1", "keitai2", "keitai3", "keitai4", "keitai5", "keitai6",
+            "keitai7", "keitai8", "keitai9", "keitai10", "keitai11", "keitai118")
+
+
+def fetch_best1(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取ベストワン (top1mobile.net): 静的HTML keitaiN.html の色別行。
+
+    「カラー／型番／JAN:xxx／買取価格:yyy円」の行だけを拾う（サマリ表の価格は拾わない）。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    pages = B1_PAGES[:limit] if limit else B1_PAGES
+    for p in pages:
+        t = f.get_text(f"https://top1mobile.net/{p}.html")
+        if not t:
+            continue
+        for jan, price in B1_LINE_RE.findall(t):
+            _keep(out, known, jan, int(price.replace(",", "")), "")
+    print(f"    買取ベストワン: {len(out):,}件（{len(pages)}ページ）", flush=True)
+    return out, len(out) > 0
+
+
+def fetch_topoffer(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取 TOP OFFER (top1-offer.com): /products/list?pageno=N（全28ページ実測）。
+
+    カード内の「JANコード: xxx」「買取価格 ￥yyy」を拾う。店名は scan_db の
+    既存表記「買取 TOP OFFER」に合わせる。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    cap = limit if limit else 40
+    fails = 0
+    page = 1
+    while page <= cap:
+        t = f.get_text(f"https://top1-offer.com/products/list?pageno={page}")
+        if not t:
+            fails += 1
+            if fails >= 3:
+                break
+            page += 1
+            continue
+        fails = 0
+        got = 0
+        for b in t.split('<div class="jan">')[1:]:
+            b = b[:1800]
+            jm = re.match(r"JANコード: (\d{13})", b)
+            pm = re.search(r'買取価格</span>\s*<span class="price-show[^"]*">\s*￥([\d,]+)', b)
+            if not (jm and pm):
+                continue
+            nm = re.search(r"<p><b>(.*?)</b></p>", b, re.S)
+            _keep(out, known, jm.group(1), int(pm.group(1).replace(",", "")),
+                  nm.group(1) if nm else "")
+            got += 1
+        if got == 0:
+            break
+        page += 1
+    print(f"    買取 TOP OFFER: {len(out):,}件（{page - 1}ページ）", flush=True)
+    return out, len(out) > 0
+
+
+def fetch_star(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取スター (kaitoristar.com): /mobile?cate=N の価格表。
+
+    JANが併記された行だけを拾う（型番のみの行は対象外）。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    cates = range(0, limit) if limit else range(0, 10)
+    for c in cates:
+        t = f.get_text(f"https://www.kaitoristar.com/mobile?cate={c}")
+        if not t:
+            continue
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", t, re.S):
+            jm = re.search(r"JAN:\s*(\d{13})", tr)
+            pm = re.search(r'prt-price"[^>]*>&yen;([\d,]+)', tr)
+            if not (jm and pm):
+                continue
+            nm = re.search(r'prt-name">(.*?)</td>', tr, re.S)
+            _keep(out, known, jm.group(1), int(pm.group(1).replace(",", "")),
+                  nm.group(1) if nm else "")
+    print(f"    買取スター: {len(out):,}件", flush=True)
+    return out, len(out) > 0
+
+
+def _wc_store_fetch(f: Fetcher, base: str, limit: int = 0) -> tuple[dict, bool]:
+    """WooCommerce Store API（公開）の全商品から、単品商品の JAN+価格 を拾う。
+
+    JANは商品説明文に記載されているものだけを使う。バリエーション商品は
+    価格が状態・仕様で変わるため対象外（単品かつ JAN が1つだけの商品に限る）。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    cap = limit if limit else 40
+    fails = 0
+    page = 1
+    while page <= cap:
+        b = f.get(f"{base}/wp-json/wc/store/v1/products?per_page=100&page={page}")
+        if not b:
+            fails += 1
+            if fails >= 3:
+                break
+            page += 1
+            continue
+        fails = 0
+        try:
+            rows = json.loads(b.decode("utf-8", "ignore"))
+        except Exception:
+            break
+        if not rows:
+            break
+        for p in rows:
+            if p.get("type") == "variable" or p.get("has_options"):
+                continue
+            try:
+                price = int((p.get("prices") or {}).get("price") or 0)
+            except Exception:
+                price = 0
+            if price <= 0:
+                continue
+            desc = re.sub(r"<[^>]+>", " ",
+                          (p.get("description") or "") + " " + (p.get("short_description") or ""))
+            jans = set(re.findall(r"\d{13}", desc))
+            if len(jans) != 1:
+                continue
+            _keep(out, known, jans.pop(), price, p.get("name") or "")
+        if len(rows) < 100:
+            break
+        page += 1
+    return out, len(out) > 0
+
+
+def fetch_toban(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取当番 (tobansyoji.co.jp): WooCommerce Store API（全1,225件実測）。"""
+    out, ok = _wc_store_fetch(f, "https://tobansyoji.co.jp", limit)
+    print(f"    買取当番: {len(out):,}件", flush=True)
+    return out, ok
+
+
+def fetch_rakuen(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取楽園 (keitairakuen.com): WooCommerce Store API（全1,452件実測）。"""
+    out, ok = _wc_store_fetch(f, "https://www.keitairakuen.com", limit)
+    print(f"    買取楽園: {len(out):,}件", flush=True)
+    return out, ok
+
+
+def fetch_tojo(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """買取TOJO (kaitoritojo.jp): sitemap の商品詳細ページの JSON-LD から JAN+価格。
+
+    詳細ページの構造化データ（gtin13 / offers.price）がそのまま買取価格。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    t = f.get_text("https://kaitoritojo.jp/sitemap.xml")
+    if not t:
+        return out, False
+    urls = re.findall(r"<loc>(https://kaitoritojo\.jp/products/[^<]+)</loc>", t)
+    if limit:
+        urls = urls[:limit * 20]
+    fails = 0
+    for u in urls:
+        d = f.get_text(u)
+        if not d:
+            fails += 1
+            if fails >= 5:
+                break
+            continue
+        jm = re.search(r'"gtin13":"(\d{13})"', d)
+        pm = re.search(r'"offers":\{"@type":"Offer"[^}]*?"price":(\d+)', d)
+        if not (jm and pm):
+            continue
+        nm = re.search(r"<h1[^>]*>([^<]+)</h1>", d)
+        _keep(out, known, jm.group(1), int(pm.group(1)), nm.group(1) if nm else "")
+    print(f"    TOJO: {len(out):,}件（詳細{len(urls)}ページ）", flush=True)
+    return out, len(out) > 0
+
+
+PD_CATS = ("phone", "tablet", "camera", "game", "pc", "electric",
+           "daily", "liquor", "instax-camera", "steam")
+
+
+def fetch_panda(f: Fetcher, limit: int = 0) -> tuple[dict, bool]:
+    """PANDA買取 (panda-kaitori.co.jp): カテゴリ別価格表（?cpro=カテゴリ）。
+
+    表の行（JANコード／商品名／新品価格）を拾う。
+    """
+    known = _known_jans()
+    out: dict[str, dict] = {}
+    cats = PD_CATS[:limit] if limit else PD_CATS
+    for c in cats:
+        t = f.get_text(f"https://panda-kaitori.co.jp/?cpro={c}")
+        if not t:
+            continue
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", t, re.S):
+            jm = re.search(r'tb-var"><span>(\d{13})</span>', tr)
+            if not jm:
+                continue
+            cell = re.search(r'tb-price">(.*?)</td>', tr, re.S)
+            pm = re.search(r"¥([\d,]+)", cell.group(1)) if cell else None
+            if not pm:
+                continue
+            nm = re.search(r'product-name">(.*?)</div>', tr, re.S)
+            _keep(out, known, jm.group(1), int(pm.group(1).replace(",", "")),
+                  nm.group(1) if nm else "")
+    print(f"    PANDA買取: {len(out):,}件（{len(cats)}カテゴリ）", flush=True)
+    return out, len(out) > 0
+
+
 # ---------------------------------------------------------------- 補助データ（実売価格・買取wiki）
 
 CACHE_RETAIL = ROOT / "retail_cache.json"     # enrich.py が作る {jan: {retail, shop, src, at}}
@@ -826,7 +1221,8 @@ def load_wiki_rows() -> dict:
     for jan, row in (load_json_file(CACHE_WIKI, {}) or {}).items():
         price = int((row or {}).get("price") or 0)
         if price > 0 and jan_ok(jan):
-            out[jan] = {"price": price, "name": (row or {}).get("name") or ""}
+            out[jan] = {"price": price, "name": (row or {}).get("name") or "",
+                        "at": int((row or {}).get("at") or 0)}
     return out
 
 
@@ -908,6 +1304,17 @@ def add_trend(db: dict, today: str) -> dict:
 
 AUTO_NOTE_RE = re.compile(r"^(新品・|新品／)")
 
+# ---- クオートの鮮度管理（2026-12-01 追加）----
+# これまで追加店は「前回より高い額の時だけ」更新していたため、値下がりが永久に残り、
+# 掲載が消えた店の古い高値が最高額として入荷アラートに出続けていた
+# （例: OP-18 神の支配 買取ホムラ 10,500円／1丁目 8,000円 が実勢5,800円を上回ったまま）。
+# 今日の取得で確認できた額（qat=今日）を「生きている額」とし、次の2つで古い額を落とす。
+#   1) 全件をたどれる店の一覧から消えた＝掲載終了 → その店の額を削除
+#   2) 今日確認できていない額が、今日確認できた最高額以上 → 最高額の判定から外す
+#      （下位に残る古い額は参考値として残す＝データを無駄に消さない）
+FULL_CATALOG_SHOPS = frozenset({SHOP_KS, SHOP_HM, SHOP_TO, SHOP_JC, SHOP_TB, SHOP_RE, SHOP_TJ, SHOP_AB})
+FULL_CATALOG_MIN_RATIO = 0.6   # 前回の掲載件数からこれ以上減っていたら取得異常とみて削除しない
+
 
 def note_for(quotes: dict) -> str:
     if not quotes:
@@ -924,14 +1331,18 @@ def note_for(quotes: dict) -> str:
 
 def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan: dict | None,
           rd: dict | None, rd_complete: bool, today: str,
-          extras: dict[str, dict] | None = None, retail: dict | None = None) -> dict:
+          extras: dict[str, dict] | None = None, retail: dict | None = None,
+          extras_complete: dict[str, bool] | None = None) -> dict:
     items = db.get("items") or []
     by_jan = {it["jan"]: it for it in items if it.get("jan")}
     by_id = {it["id"]: it for it in items}
     by_cco = {it["kc"]: it for it in items if it.get("kc")}
     stat = {"更新": 0, "据え置き": 0, "新規": 0, "値上がり": 0, "値下がり": 0,
             "買取商店": 0, "家電市場": 0, "買取ルデヤ": 0, SHOP_MR: 0, SHOP_KK: 0,
-            SHOP_TW: 0, SHOP_DR: 0, SHOP_JC: 0, SHOP_HM: 0, SHOP_WK: 0, "実売": 0}
+            SHOP_TW: 0, SHOP_DR: 0, SHOP_JC: 0, SHOP_HM: 0, SHOP_WK: 0, SHOP_1C: 0,
+            SHOP_AB: 0, SHOP_SM: 0, SHOP_B1: 0, SHOP_TO: 0, SHOP_ST: 0,
+            SHOP_TB: 0, SHOP_RE: 0, SHOP_TJ: 0, SHOP_PD: 0, "実売": 0,
+            "掲載終了": 0, "失効": 0}
     refreshed = set()
     if ks:
         refreshed.add(SHOP_KS)
@@ -942,6 +1353,13 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
     for shop, rows in (extras or {}).items():
         if rows:
             refreshed.add(shop)
+
+    def touch(rec: dict, shop: str, day: str) -> None:
+        """その店の額を今日確認したことを記録する（鮮度判定用）。"""
+        qat = rec.get("qat")
+        if not isinstance(qat, dict):
+            qat = rec["qat"] = {}
+        qat[shop] = day
 
     def source_rec(jan: str, name: str, cat: str, price: int, note: str, shop: str = SHOP_KS) -> dict:
         """JANの商品を返す（DBに無ければ新規作成）。"""
@@ -960,6 +1378,7 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
         for jan, row in ks.items():
             rec = source_rec(jan, row["name"], row["cat"], row["price"], row["note"])
             rec["quotes"][SHOP_KS] = row["price"]
+            touch(rec, SHOP_KS, today)
             stat["買取商店"] += 1
         if ks_complete:
             for jan, rec in list(by_jan.items()):
@@ -967,6 +1386,10 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
                 # 今日の一覧に載っていない＝掲載終了。ほかの店の額が残っている時だけ消す
                 if SHOP_KS in q and jan not in ks and len(q) > 1:
                     del q[SHOP_KS]
+                    qat = rec.get("qat")
+                    if isinstance(qat, dict):
+                        qat.pop(SHOP_KS, None)
+                    stat["掲載終了"] += 1
 
     # 2) 家電市場（cco で照合。前回値は消さない＝カテゴリ巡回は部分的なため）
     if ki is not None:
@@ -983,6 +1406,7 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
                 rec["kc"] = cco
                 by_cco[cco] = rec
             rec["quotes"][SHOP_KI] = row["price"]
+            touch(rec, SHOP_KI, today)
             stat["家電市場"] += 1
 
     # 3) 買取ルデヤ（JANで照合。前回値は消さない）
@@ -993,10 +1417,11 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
                 rec = source_rec(jan, row["name"], map_cat(None, row["name"]), row["price"],
                                  "新品・カテゴリ別価格表")
             rec["quotes"][SHOP_RD] = row["price"]
+            touch(rec, SHOP_RD, today)
             stat["買取ルデヤ"] += 1
 
-    # 4) 追加店（森森買取・携帯空間・トゥインクル・ドラゴンモバイル・ジェーシカ）
-    #    すべて「新品・未開封」額。前回値は消さない（各店の公開範囲が日で変わるため）
+    # 4) 追加店（森森買取・携帯空間・トゥインクル・ドラゴンモバイル・ジェーシカほか）
+    #    すべて「新品・未開封」額。今日取れた額は、値下がりでもそのまま採用する
     for shop, rows in (extras or {}).items():
         if not rows:
             continue
@@ -1005,10 +1430,53 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
             if not rec:
                 rec = source_rec(jan, row["name"], map_cat(None, row["name"]), row["price"],
                                  "新品・公開一覧の買取額", shop)
-            cur = rec["quotes"].get(shop) or 0
-            if row["price"] > cur:
-                rec["quotes"][shop] = row["price"]
+            rec["quotes"][shop] = int(row["price"])
+            day = today
+            if shop == SHOP_WK and row.get("at"):
+                # 買取wikiはJAN検索キャッシュ。実際に調べた日を確認日にする
+                try:
+                    day = dt.datetime.fromtimestamp(int(row["at"]), JST).strftime("%Y-%m-%d")
+                except Exception:
+                    day = today
+            touch(rec, shop, day)
             stat[shop] += 1
+
+    # 4.5) 全件をたどれる店の今日の一覧から消えた額（掲載終了）を落とす
+    for shop, rows in (extras or {}).items():
+        if not rows or shop not in FULL_CATALOG_SHOPS or not (extras_complete or {}).get(shop):
+            continue
+        fresh = set(rows)
+        prev_n = sum(1 for rec in items if (rec.get("quotes") or {}).get(shop))
+        if len(fresh) < max(20, int(prev_n * FULL_CATALOG_MIN_RATIO)):
+            continue        # 取得異常（一覧が大きく欠けた）とみて何も消さない
+        for rec in items:
+            q = rec.get("quotes") or {}
+            if shop not in q or rec.get("jan") in fresh:
+                continue
+            if len(q) > 1:
+                del q[shop]
+                qat = rec.get("qat")
+                if isinstance(qat, dict):
+                    qat.pop(shop, None)
+                stat["掲載終了"] += 1
+
+    # 4.6) 今日確認できていない古い高値で最高額が吊り上がらないようにする
+    for rec in items:
+        q = rec.get("quotes") or {}
+        qat = rec.get("qat") if isinstance(rec.get("qat"), dict) else {}
+        if not q or not qat:
+            continue
+        fresh = [int(v) for s, v in q.items() if qat.get(s) == today and int(v or 0) > 0]
+        if not fresh:
+            continue        # 今日の確認が1件もない商品は触らない（取得全滅の日に消さない）
+        best_fresh = max(fresh)
+        for shop in list(q):
+            if shop in qat and qat[shop] == today:
+                continue
+            if int(q.get(shop) or 0) >= best_fresh:
+                del q[shop]
+                qat.pop(shop, None)
+                stat["失効"] += 1
 
     # 5) 最高額と更新日を決め直す（15社の外の店の額は、その店の額として持ち続ける）
     for rec in items:
@@ -1082,7 +1550,8 @@ def main() -> int:
     ap.add_argument("--source", default="all",
                     choices=["all", "kaitorishouten", "kadenichiba", "rudeya",
                              "morimori", "keitaispace", "twinkle", "dragon", "jcka",
-                             "homura", "wiki"],
+                             "homura", "wiki", "1chome", "aboutec", "somurie", "best1",
+                             "topoffer", "star", "toban", "rakuen", "tojo", "panda"],
                     help="取得する店を限定")
     ap.add_argument("--limit", type=int, default=0, help="各店のページ数上限（動作確認用）")
     ap.add_argument("--delay", type=float, default=0.2, help="リクエスト間の待ち時間（秒）")
@@ -1167,6 +1636,7 @@ def main() -> int:
         print(f"      → {len(rd):,}件・{'完全' if rd_complete else '失敗あり'}")
 
     extras: dict[str, dict] = {}
+    extras_complete: dict[str, bool] = {}
     EXTRA_SRC = [
         ("morimori", SHOP_MR, "[4/8] 森森買取 カテゴリ別価格一覧", fetch_morimori),
         ("keitaispace", SHOP_KK, "[5/8] 携帯空間 商品一覧（未使用）", fetch_keitaispace),
@@ -1174,6 +1644,16 @@ def main() -> int:
         ("dragon", SHOP_DR, "[7/8] ドラゴンモバイル 買取価格", fetch_dragon),
         ("jcka", SHOP_JC, "[8/10] ジェーシカ 買取価格表（未開封）", fetch_jcka),
         ("homura", SHOP_HM, "[9/10] 買取ホムラ 公開API（新品・未使用）", fetch_homura),
+        ("1chome", SHOP_1C, "[10/11] 買取1丁目 買取強化API（未開封）", fetch_1chome),
+        ("aboutec", SHOP_AB, "[11/20] アバウテック 公開一覧（新品）", fetch_aboutec),
+        ("somurie", SHOP_SM, "[12/20] 買取ソムリエ カテゴリ一覧（新品）", fetch_somurie),
+        ("best1", SHOP_B1, "[13/20] 買取ベストワン 価格表（新品）", fetch_best1),
+        ("topoffer", SHOP_TO, "[14/20] 買取 TOP OFFER 商品一覧（新品）", fetch_topoffer),
+        ("star", SHOP_ST, "[15/20] 買取スター 価格表（新品）", fetch_star),
+        ("toban", SHOP_TB, "[16/20] 買取当番 Store API（新品）", fetch_toban),
+        ("rakuen", SHOP_RE, "[17/20] 買取楽園 Store API（新品）", fetch_rakuen),
+        ("tojo", SHOP_TJ, "[18/20] TOJO 商品詳細 JSON-LD（新品・未開封）", fetch_tojo),
+        ("panda", SHOP_PD, "[19/20] PANDA買取 カテゴリ価格表（新品）", fetch_panda),
     ]
     for key, shop, label, fn in EXTRA_SRC:
         if not (want_all or args.source == key):
@@ -1187,12 +1667,14 @@ def main() -> int:
             rows, done = fn(f_mr if key == "morimori" else f, args.limit)
             save(key, rows, done)
         extras[shop] = rows
+        extras_complete[shop] = bool(done)
         print(f"      → {len(rows):,}件・{'完全' if done else '一部のみ/失敗あり'}")
 
     # 買取wiki（enrich.py がJAN検索で貯めたキャッシュを1店として合流）
     wiki_rows = load_wiki_rows()
     if wiki_rows:
         extras[SHOP_WK] = wiki_rows            # キャッシュなので毎回合流（通信なし）
+        extras_complete[SHOP_WK] = False        # 巡回キャッシュなので「載っていない＝終了」ではない
         print(f"[10/10] 買取wiki（JAN検索キャッシュ）: {len(wiki_rows):,}件")
     retail = load_json_file(CACHE_RETAIL, {}) or {}
     if retail:
@@ -1203,7 +1685,8 @@ def main() -> int:
               "scan_db.json は書き換えていません。")
         return 1
 
-    stat = apply(db, ks, ks_complete, ki, ki_jan, rd, rd_complete, today, extras, retail)
+    stat = apply(db, ks, ks_complete, ki, ki_jan, rd, rd_complete, today, extras, retail,
+                 extras_complete)
     trend = add_trend(db, today)
     print(f"前日比: 比較{trend['compared']:,}件（+{trend['up']:,} / -{trend['down']:,} / 変わらず{trend['flat']:,}）"
           f" 基準日 {trend['d1'] or 'なし'}")
