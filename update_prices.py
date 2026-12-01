@@ -1430,7 +1430,6 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
             if not rec:
                 rec = source_rec(jan, row["name"], map_cat(None, row["name"]), row["price"],
                                  "新品・公開一覧の買取額", shop)
-            rec["quotes"][shop] = int(row["price"])
             day = today
             if shop == SHOP_WK and row.get("at"):
                 # 買取wikiはJAN検索キャッシュ。実際に調べた日を確認日にする
@@ -1438,6 +1437,13 @@ def apply(db: dict, ks: dict | None, ks_complete: bool, ki: dict | None, ki_jan:
                     day = dt.datetime.fromtimestamp(int(row["at"]), JST).strftime("%Y-%m-%d")
                 except Exception:
                     day = today
+            if shop == SHOP_WK and day != today:
+                # 古いwiki値で最高額を吊り上げない（毎時の「追加→失効」の繰り返しも防ぐ）
+                others = [int(v) for s2, v in rec["quotes"].items()
+                          if s2 != SHOP_WK and int(v or 0) > 0]
+                if others and int(row["price"]) >= max(others):
+                    continue
+            rec["quotes"][shop] = int(row["price"])
             touch(rec, shop, day)
             stat[shop] += 1
 
