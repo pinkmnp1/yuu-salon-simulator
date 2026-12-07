@@ -780,6 +780,33 @@ textarea.csv{
 .tr-row .nm{flex:1;min-width:0;font-size:12px;line-height:1.35;word-break:break-word}
 .tr-row .df{flex:none;font-family:var(--mono);font-size:12.5px;font-weight:800;text-align:right}
 .tr-row .df small{display:block;font-size:10px;color:var(--muted);font-weight:700}
+.tr-item{margin-bottom:6px}
+.tr-row{width:100%;text-align:left;font-family:inherit;color:inherit;margin-bottom:0;-webkit-appearance:none;appearance:none}
+.tr-row .nm .tr-best{display:block;font-family:var(--mono);font-size:10.5px;color:var(--muted);font-weight:700;margin-top:2px;letter-spacing:0}
+.tr-row .cv{flex:none;width:10px;text-align:center;font-size:9px;color:var(--muted);transition:transform .15s}
+.tr-item.open .tr-row{border-color:rgba(76,141,255,.6);border-bottom-left-radius:0;border-bottom-right-radius:0}
+.tr-item.open .tr-row .cv{transform:rotate(180deg)}
+.tr-detail{border:1px solid rgba(76,141,255,.5);border-top:none;border-radius:0 0 12px 12px;background:rgba(10,14,26,.94);padding:10px 10px 12px;margin-bottom:6px}
+.tr-bestbox{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;padding:8px 10px;border-radius:10px;background:linear-gradient(150deg,rgba(43,255,136,.14),rgba(8,10,20,.5));border:1px solid rgba(43,255,136,.4)}
+.tr-bestbox .bp{font-family:var(--mono);font-size:19px;font-weight:800;color:var(--green)}
+.tr-bestbox .bs{font-size:11.5px;font-weight:800}
+.tr-bestbox .bd{flex:1 1 100%;font-family:var(--mono);font-size:11px;color:var(--muted);font-weight:700;margin-top:2px}
+.tr-bestbox .bd.pos{color:var(--green)}
+.tr-bestbox .bd.neg{color:var(--red)}
+.tr-shoplbl{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:10px;font-weight:800;letter-spacing:.04em;color:var(--muted);margin:11px 2px 5px}
+.tr-shops{display:flex;flex-direction:column;gap:4px}
+.tr-shop{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,.03);border:1px solid var(--line);text-decoration:none;color:var(--txt);font-size:12px;line-height:1.3}
+.tr-shop .sn{flex:1;min-width:0;word-break:break-word;font-weight:700}
+.tr-shop .sp{flex:none;font-family:var(--mono);font-weight:800;font-size:12.5px}
+.tr-shop .sd{flex:none;min-width:52px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--muted)}
+.tr-shop .go{flex:none;font-size:10px;color:var(--muted)}
+.tr-shop.best{background:linear-gradient(150deg,rgba(43,255,136,.16),rgba(8,10,20,.5));border-color:rgba(43,255,136,.5)}
+.tr-shop.best .sp{color:var(--green)}
+.tr-shop.best .sd{color:var(--green)}
+.tr-meta{display:flex;flex-wrap:wrap;gap:4px 6px;margin-top:9px}
+.tr-meta span{font-family:var(--mono);font-size:10.5px;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--muted)}
+.tr-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.tr-note{font-size:11px;line-height:1.65;color:var(--muted);margin-top:8px}
 .sc-verdict{margin:10px 0 0;padding:12px;border-radius:14px;border:1px solid var(--line);background:rgba(8,10,20,.6)}
 .sc-verdict .lbl{font-family:var(--mono);font-size:20px;font-weight:800}
 .sc-verdict .why{font-size:11.5px;line-height:1.6;color:var(--muted);margin-top:4px}
@@ -2476,6 +2503,7 @@ input::placeholder{opacity:.35}
   <section class="panel" id="panel-trend" role="tabpanel" aria-labelledby="tab-trend" hidden>
     <div class="card">
       <p class="card-title">📈 今日の急騰 TOP20 <span class="hint">前日比</span></p>
+      <p class="tip" style="margin:-4px 0 10px">商品をタップすると、<b>各買取店の価格（高い順）と前日比</b>がその場で開きます。</p>
       <div class="tr-tiles" id="tr-tiles"></div>
       <div id="tr-up"></div>
       <p class="empty" id="tr-up-empty" hidden>まだ前日データがありません。今日から毎時ためて、明日の朝には出ます。</p>
@@ -8334,6 +8362,169 @@ function gkSetSeg(id, attr, value) {
 }
 
 /* ---- 急騰・相場 ---- */
+/* 2026-12-08: 行をタップすると、その場で価格の内訳（各買取店・前日比・JAN/型番）を開く。
+   一覧は軽く保ちたいので、詳細は開いた時に trDetailHtml() で組み立てる。 */
+var TR_ITEMS = {};
+
+function trNum(n) {
+  return Math.round(Math.abs(YS.num(n, 0))).toLocaleString("ja-JP");
+}
+function trSigned(n) {
+  var v = YS.num(n, 0);
+  return (v > 0 ? "+" : (v < 0 ? "\u2212" : "")) + trNum(v) + "円";
+}
+function trUp(el, stop, attr) {
+  while (el && el !== stop) {
+    if (el.getAttribute && el.getAttribute(attr) !== null) { return el; }
+    el = el.parentNode;
+  }
+  return null;
+}
+function trItemEl(id) {
+  var list = document.querySelectorAll("#panel-trend .tr-item"), i;
+  for (i = 0; i < list.length; i++) {
+    if (list[i].getAttribute("data-id") === id) { return list[i]; }
+  }
+  return null;
+}
+function trShopUrl(shop, it, full) {
+  var norm = YS.scanNormShop(shop), i, s, q;
+  if (full && full.kc && norm === "家電市場") {
+    return "https://www.kaden-ichiba.com/item/detail/" + encodeURIComponent(String(full.kc));
+  }
+  for (i = 0; i < YS.SHOPS.length; i++) {
+    s = YS.SHOPS[i];
+    if (YS.scanNormShop(s.name) === norm) {
+      q = it.model || it.jan || it.name || "";
+      return q ? (s.search + encodeURIComponent(q) + (s.tail || "")) : s.base;
+    }
+  }
+  return "https://www.google.com/search?q=" +
+    encodeURIComponent(shop + " 買取 " + (it.jan || it.model || it.name || ""));
+}
+/* quotes（全店）→ 高い順の配列。無ければスキャナーが持つ16店ぶんの価格表から作る。 */
+function trQuotes(it) {
+  var full = (window.DBMAP && window.DBMAP[it.id]) ? window.DBMAP[it.id] : null;
+  var src = (full && full.quotes) ? full.quotes : (it.quotes || null);
+  var arr = [], name, v, i, qs;
+  if (src) {
+    for (name in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, name)) { continue; }
+      v = YS.num(src[name], 0);
+      if (v > 0) { arr.push({ name: String(name), price: v }); }
+    }
+  } else {
+    qs = YS.scanShopQuotes(it, it.model || it.jan || it.name);
+    for (i = 0; i < qs.length; i++) {
+      if (qs[i].price > 0) { arr.push({ name: qs[i].name, price: qs[i].price }); }
+    }
+  }
+  arr.sort(function (a, b) {
+    return (b.price - a.price) || (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0));
+  });
+  return { list: arr, full: full };
+}
+function trDetailHtml(it) {
+  var q = trQuotes(it), arr = q.list, full = q.full, i;
+  var bestP = YS.num(it.price, 0), bestShop = it.shop || "";
+  if (arr.length && arr[0].price > bestP) { bestP = arr[0].price; bestShop = arr[0].name; }
+  var d1 = YS.num(it.d1, 0), d1p = YS.num(it.d1p, 0);
+  var h = '<div class="tr-bestbox">';
+  h += '<div class="bp">' + (bestP > 0 ? "\u00a5" + trNum(bestP) : "\u2014") + "</div>";
+  h += '<div class="bs">' + esc(bestShop || "価格未取得") + "</div>";
+  if (d1) {
+    var prev = bestP - d1;
+    h += '<div class="bd ' + (d1 > 0 ? "pos" : "neg") + '">前日推定 ' + trNum(prev) + "円 \u2192 今日 " +
+      trNum(bestP) + "円（" + trSigned(d1) + " / " + (d1p > 0 ? "+" : "\u2212") +
+      Math.abs(d1p).toFixed(1) + "%）" +
+      (it.d1s && it.d1s !== bestShop ? " \u30fb前日は" + esc(it.d1s) : "") + "</div>";
+  } else {
+    h += '<div class="bd">前日比データなし（前日と同水準）</div>';
+  }
+  h += "</div>";
+
+  h += '<div class="tr-shoplbl"><span>買取店の価格（高い順\u30fb' + arr.length + '店）</span><span>タップで各店 \u2197</span></div>';
+  h += '<div class="tr-shops">';
+  for (i = 0; i < arr.length; i++) {
+    var p = arr[i].price, isBest = (bestP > 0 && p === bestP);
+    h += '<a class="tr-shop' + (isBest ? " best" : "") + '" href="' + esc(trShopUrl(arr[i].name, it, full)) +
+      '" target="_blank" rel="noopener noreferrer">' +
+      '<span class="sn">' + esc(arr[i].name) + "</span>" +
+      '<span class="sp">' + trNum(p) + "円</span>" +
+      '<span class="sd">' + (isBest ? "最高" : "\u2212" + trNum(bestP - p)) + "</span>" +
+      '<span class="go">\u2197</span></a>';
+  }
+  if (!arr.length) {
+    h += '<p class="tr-note">各店の個別価格はまだ取れていません。下の「スキャン詳細」から各店で確認できます。</p>';
+  }
+  h += "</div>";
+
+  var meta = [], msrp = YS.num(it.msrp, 0),
+    rt = YS.num((full && full.retail) || it.retail, 0),
+    rts = String((full && full.retail_shop) || it.retail_shop || "");
+  if (it.cat) { meta.push(esc(it.cat)); }
+  if (it.jan) { meta.push("JAN " + esc(it.jan)); }
+  if (it.model) { meta.push("型番 " + esc(it.model)); }
+  if (msrp > 0) { meta.push("定価 " + trNum(msrp) + "円"); }
+  if (rt > 0) { meta.push("最安実売 " + trNum(rt) + "円" + (rts ? "（" + esc(rts) + "）" : "")); }
+  if (it.date) { meta.push("価格更新 " + esc(it.date)); }
+  if (meta.length) {
+    h += '<div class="tr-meta">';
+    for (i = 0; i < meta.length; i++) { h += "<span>" + meta[i] + "</span>"; }
+    h += "</div>";
+  }
+
+  h += '<div class="tr-acts">';
+  h += '<button type="button" class="btn sm primary" data-tr-scan="' + esc(it.id) + '">\ud83d\udcf7 スキャン詳細で開く</button>';
+  h += '<button type="button" class="btn sm" data-tr-hist="' + esc(it.id) + '">\ud83d\udcc8 価格推移</button>';
+  h += "</div>";
+  if (it.note) { h += '<p class="tr-note">' + esc(it.note) + "</p>"; }
+  return h;
+}
+function trClose(el) {
+  if (!el) { return; }
+  el.className = "tr-item";
+  var d = el.querySelector(".tr-detail"), r = el.querySelector(".tr-row");
+  if (d) { d.hidden = true; d.innerHTML = ""; }
+  if (r) { r.setAttribute("aria-expanded", "false"); }
+}
+function trToggle(id) {
+  var el = trItemEl(id), open, i;
+  if (!el) { return; }
+  if (el.className.indexOf("open") >= 0) { trClose(el); return; }
+  open = document.querySelectorAll("#panel-trend .tr-item.open");
+  for (i = 0; i < open.length; i++) { trClose(open[i]); }   /* 1件だけ開く */
+  var it = TR_ITEMS[id], d = el.querySelector(".tr-detail"), r = el.querySelector(".tr-row");
+  if (!it || !d) { return; }
+  d.innerHTML = trDetailHtml(it);
+  d.hidden = false;
+  el.className = "tr-item open";
+  if (r) { r.setAttribute("aria-expanded", "true"); }
+}
+function trOpenScan(id) {
+  if (pickScanId(id)) { selectTab("scan"); }
+}
+function trOpenHist(id) {
+  if (!pickScanId(id)) { return; }
+  var b = document.getElementById("gk6-hist-btn");
+  if (b) { b.click(); }
+}
+function trRowHtml(it, rank, isUp) {
+  var d = YS.num(it.d1, 0), p = YS.num(it.d1p, 0), price = YS.num(it.price, 0);
+  var sub = price > 0
+    ? "最高 \u00a5" + trNum(price) + (it.shop ? "\u30fb" + it.shop : "")
+    : "価格未取得";
+  var pct = Math.abs(p) >= 0.05 ? (p > 0 ? "+" : "\u2212") + Math.abs(p).toFixed(1) + "%" : "";
+  return '<div class="tr-item" data-id="' + esc(it.id) + '">' +
+    '<button type="button" class="tr-row" data-tr-toggle="' + esc(it.id) + '" aria-expanded="false">' +
+    '<span class="rk">' + rank + "</span>" +
+    '<span class="nm">' + esc(it.name) + '<span class="tr-best">' + esc(sub) + "</span></span>" +
+    '<span class="df ' + (isUp ? "pos" : "neg") + '">' + trSigned(d) +
+    (pct ? "<small>" + pct + "</small>" : "") + "</span>" +
+    '<span class="cv">\u25be</span></button>' +
+    '<div class="tr-detail" hidden></div></div>';
+}
+
 function renderTrend() {
   var up = [], down = [], i, it, d;
   for (i = 0; i < YS.SCAN_DB.length; i++) {
@@ -8350,16 +8541,15 @@ function renderTrend() {
   tiles += '<div class="tr-tile"><div class="k">値上がり</div><div class="v pos">' + yen(up.length) + "件</div></div>";
   tiles += '<div class="tr-tile"><div class="k">値下がり</div><div class="v neg">' + yen(down.length) + "件</div></div>";
   tiles += '<div class="tr-tile"><div class="k">比較できた商品</div><div class="v">' + yen(t.compared || 0) + "件</div></div>";
-  tiles += '<div class="tr-tile"><div class="k">基準日（前日）</div><div class="v" style="font-size:14px">' + esc(t.d1 || "—") + "</div></div>";
+  tiles += '<div class="tr-tile"><div class="k">基準日（前日）</div><div class="v" style="font-size:14px">' + esc(t.d1 || "\u2014") + "</div></div>";
   setHtml("tr-tiles", tiles);
 
+  TR_ITEMS = {};
   var h = "", n, k = 0;
   for (n = 0; n < up.length && k < 20; n++, k++) {
     it = up[n];
-    h += '<div class="tr-row" data-id="' + esc(it.id) + '"><span class="rk">' + (k + 1) + "</span>" +
-      '<span class="nm">' + esc(it.name) + "</span>" +
-      '<span class="df pos">+' + yen(YS.num(it.d1, 0)) + "円<small>" +
-      (YS.num(it.d1p, 0) > 0 ? "+" + YS.num(it.d1p, 0).toFixed(1) + "%" : "") + "</small></span></div>";
+    TR_ITEMS[it.id] = it;
+    h += trRowHtml(it, k + 1, true);
   }
   setHtml("tr-up", h);
   var upEmpty = document.getElementById("tr-up-empty");
@@ -8368,10 +8558,8 @@ function renderTrend() {
   k = 0;
   for (n = 0; n < down.length && k < 10; n++, k++) {
     it = down[n];
-    h2 += '<div class="tr-row" data-id="' + esc(it.id) + '"><span class="rk">' + (k + 1) + "</span>" +
-      '<span class="nm">' + esc(it.name) + "</span>" +
-      '<span class="df neg">' + yen(YS.num(it.d1, 0)) + "円<small>" +
-      YS.num(it.d1p, 0).toFixed(1) + "%</small></span></div>";
+    TR_ITEMS[it.id] = it;
+    h2 += trRowHtml(it, k + 1, false);
   }
   setHtml("tr-down", h2);
   var dnEmpty = document.getElementById("tr-down-empty");
@@ -8871,15 +9059,28 @@ function applyGroup(g) {
   var tr = document.getElementById("panel-trend");
   if (tr) {
     tr.addEventListener("click", function (ev) {
-      var t = ev.target;
-      while (t && t !== tr && !t.getAttribute("data-id") && t.id !== "tr-refresh") { t = t.parentNode; }
+      var t = ev.target, ref, a, rb;
       if (!t || !t.getAttribute) { return; }
-      if (t.id === "tr-refresh") {
+      /* いまの価格を取り直す */
+      rb = t;
+      while (rb && rb !== tr && rb.id !== "tr-refresh") { rb = rb.parentNode; }
+      if (rb && rb.id === "tr-refresh") {
         try { YS.scanSyncStart(); } catch (e) {}
         setTimeout(function () { renderTrend(); }, 1500);
         return;
       }
-      if (t.getAttribute("data-id")) { pickScanId(t.getAttribute("data-id")); selectTab("scan"); }
+      /* 買取店のリンクはブラウザに任せる */
+      a = t;
+      while (a && a !== tr && a.tagName !== "A") { a = a.parentNode; }
+      if (a && a.tagName === "A") { return; }
+      /* 詳細の中のボタン → スキャン詳細／価格推移 */
+      ref = trUp(t, tr, "data-tr-scan");
+      if (ref) { trOpenScan(ref.getAttribute("data-tr-scan")); return; }
+      ref = trUp(t, tr, "data-tr-hist");
+      if (ref) { trOpenHist(ref.getAttribute("data-tr-hist")); return; }
+      /* 行タップ → その場で価格詳細を開閉 */
+      ref = trUp(t, tr, "data-tr-toggle");
+      if (ref) { trToggle(ref.getAttribute("data-tr-toggle")); }
     });
   }
   var bd = document.getElementById("panel-budget");
@@ -9930,6 +10131,68 @@ try {
     if (typeof selectTab === "function") { selectTab("scan"); }
   }
 } catch (e) {}
+})();
+</script>
+<script>
+/* gk12 (2026-12-08): ?id=…／?q=… でスキャナーを直接開く（Discordの売り時アラート・店名リンクから）
+   内蔵DB→最新の scan_db.json の読み込みが終わるのを待ってから、その商品を表示する。 */
+(function () {
+  "use strict";
+  var params = null;
+  try { params = new URLSearchParams(location.search); } catch (e) { return; }
+  if (!params) { return; }
+  var id = String(params.get("id") || "").replace(/^\s+|\s+$/g, "");
+  var q = String(params.get("q") || params.get("jan") || "").replace(/^\s+|\s+$/g, "");
+  if (!id && !q) { return; }
+  var SETTLED = { ok: 1, same: 1, none: 1, error: 1 };
+  var t0 = Date.now(), done = false, waitMs = 250;
+
+  function state() { return (window.YS && YS.SCAN_SYNC) ? String(YS.SCAN_SYNC.state || "") : "idle"; }
+  function ready() {
+    return !!(window.YS && YS.SCAN_DB && YS.SCAN_DB.length && YS.scanIdIndex &&
+      typeof selectTab === "function" && typeof pickScanId === "function");
+  }
+  function miss() {
+    if (done) { return; }
+    done = true;
+    try {
+      toast(id ? "この商品は今のDBにありません（JANか型番で検索してください）"
+               : "「" + q + "」は見つかりませんでした（JANか型番で検索してください）");
+    } catch (e) {}
+  }
+  function retry() {
+    if (done) { return; }
+    if (Date.now() - t0 > 15000) { miss(); return; }
+    waitMs = Math.min(1200, Math.round(waitMs * 1.4));
+    setTimeout(attempt, waitMs);
+  }
+  function attempt() {
+    if (done) { return; }
+    if (!ready()) { retry(); return; }
+    var it = null, hits = null;
+    if (id) {
+      it = YS.scanIdIndex.get(id) || null;
+      if (!it) {
+        if (!SETTLED[state()]) { retry(); return; }
+        miss(); return;
+      }
+    } else {
+      try { hits = YS.scanSearch(YS.SCAN_DB, q); } catch (e) { hits = null; }
+      if ((!hits || !hits.length) && !SETTLED[state()]) { retry(); return; }
+      if (!hits || !hits.length) { miss(); return; }
+      it = hits[0].item;
+      try { scanHits = hits; } catch (e) {}
+    }
+    done = true;
+    try { selectTab("scan"); } catch (e) {}
+    pickScanId(it.id);
+    try { if (typeof focusScanResult === "function") { focusScanResult(); } } catch (e) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { setTimeout(attempt, 120); });
+  } else {
+    setTimeout(attempt, 120);
+  }
 })();
 </script>
 </body>
